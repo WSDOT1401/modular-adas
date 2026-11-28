@@ -535,13 +535,19 @@ class StatsWindow:
     # -- the screen --
     def on_draw(self, area, cr) -> bool:
         self.cr = cr
-        x0, y0, x1, y1 = cr.clip_extents()
-        v = self.video_at
-        if (self.has_video and v and x0 >= v[0] and y0 >= v[1]
-                and x1 <= v[0] + v[2] and y1 <= v[1] + v[3]):
-            self.paint_video()                                # a new frame, nothing else
-        else:
-            self.draw(area.get_allocated_width(), area.get_allocated_height())
+        try:
+            x0, y0, x1, y1 = cr.clip_extents()
+            v = self.video_at
+            if (self.has_video and v and x0 >= v[0] and y0 >= v[1]
+                    and x1 <= v[0] + v[2] and y1 <= v[1] + v[3]):
+                self.paint_video()                            # a new frame, nothing else
+            else:
+                self.draw(area.get_allocated_width(), area.get_allocated_height())
+        finally:
+            # cr is only valid during this call. Kept past it, the macOS
+            # GTK frees its surface on a display change (mirroring, a new
+            # monitor) and our stale copy frees it again: cairo aborts.
+            self.cr = None
         return True
 
     def draw(self, W, H) -> None:
