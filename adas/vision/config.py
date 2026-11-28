@@ -95,7 +95,7 @@ V3_M1 = _v3("m1")
 V3_M2 = _v3("m2")
 # M1 only says "a sign is here"; M2 (with its not_a_sign class) throws out
 # the mistakes, so M1 runs at run.py's low threshold.
-V3_M1_CONF = 0.25
+V3_M1_CONF = 0.4
 
 # --- Output (shared UDP contract) ------------------------------------------
 # None: adas_protocol's default, 127.0.0.1:9100, or ADAS_UDP_TARGETS if set.

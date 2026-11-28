@@ -138,6 +138,8 @@ class V3Detector:
         if keep:
             crops = [square_crop(frame, d["box"], self._m2.size) for d in keep]
             for d, (name, conf) in zip(keep, self._m2.classify(crops)):
+                if conf <= 0.6:
+                    continue                    # demo: M2 unsure, neither drawn nor sent
                 if name not in self.displayed:
                     stage = "other"
                 else:
