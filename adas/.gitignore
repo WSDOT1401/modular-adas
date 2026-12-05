@@ -16,6 +16,8 @@ vision/tests/fixtures/*
 # Raw weights and media are never committed (models/manifests/ records their
 # metadata); benchmark CSVs under experiments/ are tracked.
 *.pt
+# b01 compiled for the AI HAT (vision/tools/export_hailo.py)
+*_hailo_model/
 *.jpg
 *.mp4
 runs/
@@ -68,3 +70,15 @@ train_log_*.txt
 experiments/sign_beep/
 experiments/pi_recording/footage-test
 experiments/pi_recording/footage
+
+# --- experiments/central: the two models that ship ---
+# These are the deliverable, not a by-product -- `central/` is what gets copied
+# to the Pi, so it has to survive a plain `git clone`. 11 MB total, both files
+# far under GitHub's 100 MB per-file limit, so normal git carries them. NOT LFS:
+# a colleague without git-lfs would clone 130-byte pointer files that look like
+# weights and fail at load time, which is the exact problem this rule fixes.
+!experiments/central/**/*.pt
+
+# The 2-minute 1080p test clip in central/ is NOT one of these. It is 143 MB,
+# past GitHub's 100 MB per-file limit, so it could not be pushed even if the
+# *.mp4 rule above let it. It travels to the Pi by scp, not by clone.

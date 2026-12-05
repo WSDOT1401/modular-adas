@@ -5,6 +5,7 @@
     prelabel.py detect     b01
     prelabel.py to-colab   b01
     prelabel.py from-colab b01 ~/Downloads/predictions.csv
+    prelabel.py from-m2    b01
     prelabel.py to-cvat    b01
     prelabel.py from-cvat  b01 ~/Downloads/task_export.zip
     prelabel.py build
@@ -47,6 +48,10 @@ import classes  # noqa: E402
 BATCHES = HERE / "batches"
 DATASET = HERE / "dataset"
 MODEL = HERE.parent / "results/thai_runs_20260917-0529/f100/thai3-1280/weights/best.pt"
+# M1 is class-agnostic -- it answers "is there a sign here", not "which sign".
+# That is exactly what the picker needs, and why `pick` defaults to it while
+# `detect` still defaults to the older three-class model.
+M1 = HERE.parent / "thai-traffic-sign-v3/m1/b01-best-m1.pt"
 
 # A reviewer needs a word for every verdict, including "there is a sign here but
 # I cannot name it". Deleting the box says something different -- it says "not a
@@ -62,6 +67,17 @@ VAL_FRAC = 0.20
 
 # ----------------------------------------------------------------- plumbing --
 
+def readable(r, floor: int) -> bool:
+    """Is this source_map box big enough for M2 to be asked about it?
+
+    Short side in SOURCE pixels, the same gate build_m2.py applies when it cuts
+    training crops. Measuring one thing at train time and another at inference
+    is the quietest way to lose a score you already paid for.
+    """
+    return min(float(r["x2"]) - float(r["x1"]),
+               float(r["y2"]) - float(r["y1"])) >= floor
+
+
 def iou(a, b) -> float:
     ax1, ay1, ax2, ay2 = a
     bx1, by1, bx2, by2 = b
@@ -72,7 +88,36 @@ def iou(a, b) -> float:
     return inter / union if union > 0 else 0.0
 
 
+PARENTS = frozenset(classes.THAI_FINE_BY_PARENT)
+
+
+# ultralytics sizes its batch to the list it is handed, so 350 frames at imgsz
+# 1280 becomes one ~5 GB tensor. CPU swallows that slowly; MPS refuses it
+# outright ("Invalid buffer size") and its whole ceiling is about 5.3 GB.
+PREDICT_CHUNK = 16
+
+
+def chunked(seq, n=PREDICT_CHUNK):
+    return [seq[i:i + n] for i in range(0, len(seq), n)]
+
+
+def predict_all(model, paths, **kw):
+    """model.predict over many images, a handful at a time. See PREDICT_CHUNK."""
+    for part in chunked(paths):
+        yield from model.predict(source=part, stream=True, **kw)
+
+
 def catch_all(parent: str) -> str:
+    """The "some other sign of this kind" name for a coarse class.
+
+    An unknown parent means nothing recognised this box -- M1 is class-agnostic,
+    so every box it finds arrives as `sign`, a parent the VLM has no prompt for.
+    That is not a catch-all, it is a gap, and `dont_know` is the word for it:
+    `build` then drops the frame rather than teaching the detector that a real
+    sign is background. A human naming it in review.py is what clears it.
+    """
+    if parent not in PARENTS:
+        return "dont_know"
     group = classes.THAI_FINE_BY_PARENT[parent]
     return next((o for o in group if o.startswith("other_")), group[-1])
 
@@ -189,6 +234,28 @@ def create(bid: str, picks, workspace: pathlib.Path) -> pathlib.Path:
     return d
 
 
+def cmd_pick(a):
+    """Clips in, a batch out. Replaces splitting by seconds and choosing by eye."""
+    sys.path.insert(0, str(HERE / "app"))
+    import frames as F
+
+    ws = HERE / "app/workspace/frames"
+    picks = []
+    for v in a.clips:
+        if not v.exists():
+            sys.exit(f"{v} not found")
+        idx = F.pick(v, ws / v.stem, a.model, conf=a.conf,
+                     on_progress=lambda i, n, s=v.stem:
+                         (i % 50 == 0 or i == n) and
+                         print(f"\r  {s}  {i}/{n} frames", end="", flush=True))
+        picks += [(v.stem, f["id"], "sign") for f in idx["frames"]]
+        print(f"\r  {v.name}: kept {len(idx['frames'])} of {F.probe(v)['frames']} frames")
+    if not picks:
+        sys.exit("no frames picked — is the model finding anything at this conf?")
+    create(a.bid, picks, ws)
+    print(f"\nNext: prelabel.py detect {a.bid}")
+
+
 def cmd_new(a):
     picks = [(r["clip"], r["frame_id"], r.get("picked_as", "sign"))
              for r in rows(a.picks)]
@@ -218,13 +285,49 @@ def cmd_detect(a):
         from ultralytics import YOLO
         model = YOLO(a.model)
         paths = [str(d / "frames" / f"{r['frame_id']}.jpg") for r in todo]
-        for r, res in zip(todo, model.predict(source=paths, imgsz=a.imgsz,
-                                              conf=a.conf, stream=True, verbose=False)):
+        sys.path.insert(0, str(HERE / "app"))
+        from frames import best_device
+        for r, res in zip(todo, predict_all(model, paths, imgsz=a.imgsz, conf=a.conf,
+                                            device=best_device(), verbose=False)):
             for b in res.boxes:
                 x1, y1, x2, y2 = (float(v) for v in b.xyxy[0])
                 body.append((r["frame_id"], round(x1, 1), round(y1, 1), round(x2, 1),
                              round(y2, 1), classes.THAI3_NAMES[int(b.cls)],
                              round(float(b.conf), 3)))
+    # M1 is class-agnostic, so boxes that came from `pick` are all labelled
+    # `sign`. The VLM's prompt is chosen BY parent -- Regulatory asks a 13-way
+    # question, Warning a 6-way one -- so without a parent there is no prompt at
+    # all. The three-class model knows parents, so run it over the same frames
+    # and adopt its verdict for whichever of its boxes agrees with ours.
+    orphan = sorted({r[0] for r in body if r[5] not in PARENTS})
+    if orphan:
+        from ultralytics import YOLO
+        sys.path.insert(0, str(HERE / "app"))
+        from frames import best_device
+        coarse_model = YOLO(a.model)
+        guide = collections.defaultdict(list)
+        for fid, res in zip(orphan, predict_all(
+                coarse_model, [str(d / "frames" / f"{fid}.jpg") for fid in orphan],
+                imgsz=a.imgsz, conf=a.conf, device=best_device(), verbose=False)):
+            for b in res.boxes:
+                guide[fid].append((tuple(float(v) for v in b.xyxy[0]),
+                                   classes.THAI3_NAMES[int(b.cls)]))
+        named = 0
+        fixed = []
+        for fid, x1, y1, x2, y2, coarse, conf in body:
+            if coarse not in PARENTS:
+                box = (float(x1), float(y1), float(x2), float(y2))
+                hit = max(guide.get(fid, []), key=lambda g: iou(box, g[0]), default=None)
+                # No agreement means M1 found a sign the coarse model did not.
+                # Leave it nameless on purpose: the VLM gets no say, and
+                # review.py puts it in front of a human instead of guessing.
+                coarse = hit[1] if hit and iou(box, hit[0]) >= 0.5 else ""
+                named += coarse in PARENTS
+            fixed.append((fid, x1, y1, x2, y2, coarse, conf))
+        body = fixed
+        print(f"  coarse class: {named}/{sum(1 for r in body if r[0] in set(orphan))} "
+              f"of M1's boxes matched by the three-class model")
+
     write_rows(d / "boxes.csv",
                ["frame_id", "x1", "y1", "x2", "y2", "coarse", "conf"], sorted(body))
     meta["detected"] = sorted(have | {r["frame_id"] for r in todo})
@@ -261,7 +364,7 @@ def cmd_detect(a):
           f"({len(todo)} frames newly detected, {len(man)-len(todo)} already had boxes)")
     print(f"  {len(smap)} crops -> {crops}")
     print(f"  {empty} frames have no box at all (background for training)")
-    print(f"\nNext: prelabel.py to-colab {a.bid}")
+    print(f"\nNext: prelabel.py from-m2 {a.bid}   (or to-colab, for classes M2 has never seen)")
 
 
 # ------------------------------------------------------------------- colab --
@@ -317,6 +420,95 @@ def cmd_from_colab(a):
     print(f"\nNext: prelabel.py to-cvat {a.bid}")
 
 
+# ---------------------------------------------------------------------- m2 --
+
+def cmd_from_m2(a):
+    """Name every crop with M2 instead of Qwen.
+
+    On b02-1's label mix Qwen2.5-VL gets 42-58% of these boxes wrong, and the
+    reason is the mix, not the prompt: its best class (`information`, 99%) is
+    54% of the golden set and 16% of this footage, while its worst
+    (`no_stopping_parking`, 17%) is 26% of it. M2 scores 99% on that class and
+    88.5% over all 932 val crops. Once a class has training crops the small
+    classifier is simply the better labeller, and it runs here in seconds
+    instead of a Colab round trip.
+
+    Qwen still earns its keep for a class M2 has never seen -- `keep_right` has
+    zero crops anywhere -- because a classifier cannot name what it was never
+    trained on. That is the only distillation left to do.
+
+    Crop geometry must match training exactly or none of that transfers:
+    squared around the box centre by build_m2.square, nothing below READABLE px
+    on the short side. Boxes under the floor are left blank for a human, the
+    same way qwen_label.py leaves the crops it has no coarse class for.
+    """
+    d = find(a.bid)
+    smap = rows(need(d, "source_map.csv", "detect"))
+    # predictions.csv is where review.py keeps the human's answers too, so
+    # re-running this over a reviewed batch would quietly delete the labelling.
+    if (d / "confirmed.csv").exists() and not a.force:
+        sys.exit(f"{d.name} has been reviewed by a human — "
+                 f"predictions.csv holds their labels.\n"
+                 f"  --force to overwrite them with the model's guesses")
+    sys.path.insert(0, str(HERE.parent / "thai-traffic-sign-v3"))
+    import torch
+    from PIL import Image
+
+    import build_m2
+    import train_m2 as T
+    from demo_e2e import load_m2   # one loader, so the checkpoint contract
+                                   # cannot drift between here and the demo
+
+    dev = ("cuda" if torch.cuda.is_available() else
+           "mps" if torch.backends.mps.is_available() else "cpu")
+    model, names = load_m2(dev)
+    print(f"M2 on {dev}: {len(smap)} crops")
+
+    by_frame = collections.defaultdict(list)
+    for r in smap:
+        by_frame[r["frame_id"]].append(r)
+
+    out, small, missing = [], 0, 0
+    for fid, rs in sorted(by_frame.items()):
+        f = d / "frames" / f"{fid}.jpg"
+        if not f.exists():
+            missing += len(rs)
+            continue
+        im = Image.open(f).convert("RGB")
+        keep, batch = [], []
+        for r in rs:
+            if not readable(r, build_m2.READABLE):
+                out.append((r["crop_id"], "", ""))
+                small += 1
+                continue
+            keep.append(r["crop_id"])
+            batch.append(T.NORM(build_m2.square(
+                im, *(float(r[k]) for k in ("x1", "y1", "x2", "y2")))))
+        if not batch:
+            continue
+        with torch.no_grad():
+            p = torch.softmax(model(torch.stack(batch).to(dev)), 1)
+        conf, idx = p.max(1)
+        out += [(c, names[i], f"{v:.3f}")
+                for c, i, v in zip(keep, idx.tolist(), conf.tolist())]
+
+    # conf rides along so review.py can put the model's own doubts first; it is
+    # dropped on the first save, which is correct -- after a human looks, the
+    # number is about a guess nobody needs any more.
+    write_rows(d / "predictions.csv", ["crop_id", "pred", "conf"], sorted(out))
+    named = collections.Counter(pred for _c, pred, _v in out if pred)
+    unsure = sum(1 for _c, pred, v in out if pred and float(v) < a.unsure)
+    print(f"{d/'predictions.csv'}: {sum(named.values())}/{len(smap)} crops named")
+    if small:
+        print(f"  {small} under {build_m2.READABLE}px short side — left blank for a human")
+    if missing:
+        print(f"  {missing} crops have no frame on disk")
+    print(f"  {unsure} named below {a.unsure:.2f} confidence — review these first")
+    for n, c in named.most_common(8):
+        print(f"    {c:5d}  {n}")
+    print(f"\nNext: prelabel.py to-cvat {a.bid}")
+
+
 # -------------------------------------------------------------------- cvat --
 
 def cmd_to_cvat(a):
@@ -369,13 +561,21 @@ def cmd_to_cvat(a):
     shutil.make_archive(str(out.with_suffix("")), "zip", stage)
     shutil.rmtree(stage)
 
+    # CVAT will not create labels for you: an unregistered name fails the whole
+    # import. Hand the reviewer a file they can paste into Labels -> Raw.
+    labels = d / "cvat_labels.json"
+    labels.write_text(json.dumps(
+        [{"name": n, "type": "rectangle", "attributes": []} for n in NAMES],
+        indent=2) + "\n")
+
     n_box = sum(len(v) for v in by_frame.values())
     n_empty = len(listed) - len(by_frame)
     print(f"{out}: {len(listed)} frames, {n_box} boxes ({out.stat().st_size/1e6:.1f} MB)")
     print(f"  {n_pred} boxes pre-named by Qwen, {n_box-n_pred} fell back to a catch-all")
     print(f"  {n_empty} frames are empty — the reviewer confirms that, which is "
           f"where a missed sign gets caught")
-    print(f"\nIn CVAT: create a task with these {len(NAMES)} labels in obj.names order,\n"
+    print(f"\nIn CVAT: paste {labels} into the project's Labels -> Raw tab\n"
+          f"(all {len(NAMES)} names must exist before import or it rejects the lot),\n"
           f"upload the zip as the data, then Actions -> Upload annotations -> "
           f"'YOLO 1.1' -> the same zip.\nWhen your group is done: Export task dataset "
           f"-> 'YOLO 1.1' (untick Save images), then\n  prelabel.py from-cvat {a.bid} "
@@ -560,6 +760,10 @@ def cmd_status(_a):
 
 
 def selfcheck(_a=None):
+    assert chunked([1, 2, 3, 4, 5], 2) == [[1, 2], [3, 4], [5]]
+    assert chunked([], 2) == [] and chunked([1], 5) == [[1]]
+    assert sum(len(c) for c in chunked(list(range(350)))) == 350, "no frame dropped"
+
     assert iou((0, 0, 10, 10), (0, 0, 10, 10)) == 1.0
     assert iou((0, 0, 10, 10), (20, 20, 30, 30)) == 0.0
     # A reviewer nudging a box must still count as the same box, or the accept
@@ -572,12 +776,24 @@ def selfcheck(_a=None):
     assert NAMES[:len(classes.THAI_FINE_NAMES)] == list(classes.THAI_FINE_NAMES), \
         "fine classes must keep their index order or every exported box shifts class"
     assert "not_a_sign" in SPECIAL
+    # M2 is asked only about boxes big enough to have been training crops.
+    assert readable({"x1": "0", "y1": "0", "x2": "30", "y2": "24"}, 24)
+    assert not readable({"x1": "0", "y1": "0", "x2": "30", "y2": "23.9"}, 24)
     print("ok")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("pick", help="clips -> a new batch, frames chosen by M1")
+    p.add_argument("bid")
+    p.add_argument("clips", nargs="+", type=pathlib.Path)
+    p.add_argument("--model", type=pathlib.Path, default=M1)
+    p.add_argument("--conf", type=float, default=0.15,
+                   help="deliberately below what ships: a detector cannot show "
+                        "you the signs it misses at its own operating point")
+    p.set_defaults(fn=cmd_pick)
 
     p = sub.add_parser("new", help="picked frames -> a new batch folder")
     p.add_argument("bid")
@@ -602,6 +818,14 @@ def main():
     p.add_argument("bid")
     p.add_argument("csv", type=pathlib.Path)
     p.set_defaults(fn=cmd_from_colab)
+
+    p = sub.add_parser("from-m2", help="name the crops with M2 (no Colab)")
+    p.add_argument("bid")
+    p.add_argument("--unsure", type=float, default=0.80,
+                   help="confidence below which a crop is worth a human's time first")
+    p.add_argument("--force", action="store_true",
+                   help="overwrite a batch a human has already reviewed")
+    p.set_defaults(fn=cmd_from_m2)
 
     p = sub.add_parser("to-cvat", help="-> review.zip, for your group")
     p.add_argument("bid")

@@ -50,6 +50,16 @@ THAI3_NAMES = ["Regulatory", "Warning", "Information"]
 # As with THAI3_NAMES: this order IS the class order in data.yaml and in every
 # exported model. Append, never reorder.
 #
+# (Exception, 2026-11-15: seven names appended inside their own parent rather
+# than at the end -- chevron/merge/railway_crossing/crossroads under Warning,
+# no_pedestrians/mandatory_direction/height_limit under Regulatory -- so every
+# name after each insertion shifts. Safe only because nothing has been trained
+# on thai_fine yet; M1 collapses all of these to a single class. M2 trains on
+# this order, so from here it really is frozen.
+#
+# All seven came out of other_regulatory/other_warning, never out of a real
+# class: splitting a catch-all is free, merging two real classes is not.)
+#
 # (Exception, 2026-09-23: reserved_for_pedestrians -> pedestrian_crossing, moved
 # Regulatory -> Warning. Indices shifted, which is safe only because nothing has
 # been trained on thai_fine yet. From here on, append.)
@@ -82,7 +92,20 @@ THAI_FINE_BY_PARENT: dict[str, tuple[str, ...]] = {
         "keep_left_or_right",
         "turn_left",
         "turn_right",
+        # The blue REGULATORY sign showing a white bus: this lane or road is
+        # reserved for them. NOT the bus-stop board at the kerb, which is
+        # roadside furniture and gets its box deleted -- see `information`.
         "reserved_for_bus",
+        # Split out of other_regulatory on 2026-11-15, same reasoning as
+        # `chevron`: each was a visually unmistakable block inside the bucket,
+        # and a bucket the model cannot tell apart from itself is the one thing
+        # background-splitting says not to hand it. Counts are small on purpose
+        # -- a group under ~6 crops was left in the catch-all, because another
+        # name costs a reviewer a decision on every 30 px crop they see.
+        "no_pedestrians",      # walking figure, red ring, slash
+        "mandatory_direction", # black arrow in a RED ring -- not the blue
+                               # turn_left/turn_right, which command a turn
+        "height_limit",        # "5.00 ม." between two triangles
         "other_regulatory",
     ),
     "Warning": (
@@ -95,6 +118,19 @@ THAI_FINE_BY_PARENT: dict[str, tuple[str, ...]] = {
         # different supercategory. It is the single most common sign in
         # this footage (32 of the first 73 gold crops).
         "pedestrian_crossing",
+        # Yellow board, one fat black arrow, planted in a row around the outside
+        # of a bend. Split out of other_warning on 2026-11-15 because it was
+        # roughly half that bucket -- 229 crops of one drawing sitting in the
+        # catch-all, which is the thing a catch-all is supposed not to be. It is
+        # also the nearest neighbour to left_curve/right_curve (yellow, black,
+        # directional), so leaving it unnamed put 229 distractors against their
+        # 19 real crops. One class, not chevron_left/right: nothing downstream
+        # reads the direction, and asking a reviewer to call left-vs-right on a
+        # 30 px crop buys noise.
+        "chevron",
+        "merge",            # Y-shaped arrow, two lanes becoming one
+        "railway_crossing", # the picket-fence pictogram
+        "crossroads",       # "+", and the plain "T" side-road variant
         "other_warning",
     ),
     # Thai Information signs are mostly text and direction boards with no fixed
@@ -110,11 +146,46 @@ THAI_FINE_BY_PARENT: dict[str, tuple[str, ...]] = {
         # Catch-all, and deliberately the only other entry: Thai information
         # signs are mostly text and direction boards with no fixed iconography,
         # so there is nothing stable to enumerate. Keep it last.
+        #
+        # THE RULE, written down 2026-11-16 because not having it was costing
+        # real labels. `information` is a GUIDE SIGN ERECTED BY THE ROAD
+        # AUTHORITY: place names, distances, direction arrows, lane diagrams,
+        # facility boards. Anything else rectangular with text on it is NOT a
+        # sign and its box is deleted -- shop fronts, billboards, posters, and
+        # bus-stop boards at the kerb.
+        #
+        # An appearance test cannot settle this, which is why one was not
+        # enough: a billboard really is "a large board with text", and the
+        # classifier calls one `information` at 0.94 for exactly that reason.
+        # The test is who put it there and whether it helps you drive.
+        #
+        # It matters because `information` is one of the 13 the dash SHOWS.
+        # Label a bus shelter `information` and the screen speaks at every bus
+        # stop -- not a quiet error, a driver-visible one. Of M2's `not_a_sign`
+        # mistakes, 10 went to `information` and 9 to `reserved_for_bus`: over
+        # half of them landed on this one boundary, because the labels said
+        # both answers. See JOURNAL 2026-11-16.
         "information",
     ),
 }
 
 THAI_FINE_NAMES = [n for group in THAI_FINE_BY_PARENT.values() for n in group]
+
+# The 13 M2 actually SHOWS on the dash. The other 15 are helper classes: a right
+# answer the driver never sees. Training on a name per sign family rather than
+# one "other" bucket is Background Splitting (Mullapudi et al., CVPR 2021) --
+# a catch-all is the hardest kind of class to learn, and we already had the
+# labels. See JOURNAL 2026-11-15.
+#
+# This list is also what the scoreboard averages over, so it is what M2's
+# train/val split is built to cover: a class with no val crops is a blank cell
+# in the presentation, which is the one thing a split can control.
+THAI_FINE_DISPLAYED: tuple[str, ...] = (
+    "stop", "no_left_turn", "no_right_turn", "no_right_u_turn", "speed_limit",
+    "keep_left", "keep_right", "keep_left_or_right", "turn_left", "turn_right",
+    "left_curve", "right_curve", "information",
+)
+assert set(THAI_FINE_DISPLAYED) <= set(THAI_FINE_NAMES)
 
 # fine class name -> its thai3 parent, for the VLM prompt and for collapsing a
 # fine prediction back to the coarse label.
